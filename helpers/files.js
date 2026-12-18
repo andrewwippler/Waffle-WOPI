@@ -10,6 +10,13 @@ const TEMPLATE_MAP = {
   pptx: "presentation.pptx",
 };
 
+const DEFAULT_PAGE_SIZE = "A4";
+
+const PAGE_SIZES = {
+  A4: { w: "11906", h: "16838" }, // twips (A4 210mm x 297mm)
+  Letter: { w: "12240", h: "15840" }, // twips (US Letter 8.5in x 11in)
+};
+
 function escapeXml(str) {
   return str
     .replace(/&/g, "&amp;")
@@ -17,6 +24,13 @@ function escapeXml(str) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&apos;");
+}
+
+function normalizePageSize(pageSize) {
+  if (!pageSize || typeof pageSize !== "string") return DEFAULT_PAGE_SIZE;
+  const key = pageSize.trim().toLowerCase();
+  if (key === "letter") return "Letter";
+  return "A4";
 }
 
 async function updateDocumentMetadata(filePath, creator) {
@@ -105,14 +119,66 @@ async function applyFontToDocx(docxPath, fontPrefs) {
 }
 
 /**
+ * Apply page size to a .docx file's word/document.xml
+ * @param {string} docxPath - Path to the .docx file (modified in place)
+ * @param {string} pageSize - "A4" or "Letter"
+ */
+async function applyPageSizeToDocx(docxPath, pageSize) {
+  const normalized = normalizePageSize(pageSize);
+  const size = PAGE_SIZES[normalized];
+
+  const fileData = fs.readFileSync(docxPath);
+  const zip = await JSZip.loadAsync(fileData);
+  const docFile = zip.file("word/document.xml");
+  if (!docFile) return;
+
+  let xml = await docFile.async("string");
+  if (xml.includes("<w:pgSz ")) {
+    xml = xml.replace(
+      /<w:pgSz([^>]*?)\bw:w="[^"]*"([^>]*?)\bw:h="[^"]*"([^>]*?)\/>/,
+      `<w:pgSz$1w:w="${size.w}"$2w:h="${size.h}"$3/>`
+    );
+  } else if (xml.includes("<w:sectPr")) {
+    // No pgSz present; insert one into sectPr
+    xml = xml.replace(
+      /<w:sectPr([^>]*)>/,
+      `<w:sectPr$1><w:pgSz w:w="${size.w}" w:h="${size.h}"/>`
+    );
+  } else {
+    return;
+  }
+
+  zip.file("word/document.xml", xml);
+  const content = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
+  fs.writeFileSync(docxPath, content);
+}
+
+/**
  * Create an empty file at the given path.
  * @param {string} filePath - Full path where the file should be saved.
  * @param {string} fileType - The file type to create. Defaults to "docx".
  * @param {string} creator - The creator name to set in the document metadata. Defaults to 'Collabora Middleware'.
- * @param {object} [fontPrefs] - Optional font preferences { font, fontSize } to apply to .docx files
+ * @param {object} [options] - Optional settings { fontPrefs, pageSize }
+ * @param {object} [legacyFontPrefs] - Backward-compat 4th arg when options were fontPrefs
  * @returns {Promise<string>} Resolves with the file path once saved.
  */
-async function createEmptyFile(filePath, fileType = "docx", creator = "Collabora Middleware", fontPrefs) {
+async function createEmptyFile(filePath, fileType = "docx", creator = "Collabora Middleware", options, legacyFontPrefs) {
+  let fontPrefs = null;
+  let pageSize = DEFAULT_PAGE_SIZE;
+
+  if (options && (options.fontPrefs !== undefined || options.pageSize !== undefined)) {
+    fontPrefs = options.fontPrefs || null;
+    pageSize = options.pageSize || DEFAULT_PAGE_SIZE;
+  } else if (options && (options.font || options.fontSize)) {
+    // Backward compat: 4th arg was fontPrefs directly
+    fontPrefs = options;
+  } else if (options && typeof options === "string") {
+    pageSize = options;
+  }
+
+  // Backward compat: 5th arg could be pageSize in future; ignore unknown
+  void legacyFontPrefs;
+
   const templateFile = path.join(TEMPLATES_DIR, TEMPLATE_MAP[fileType] || TEMPLATE_MAP.docx);
 
   if (!fs.existsSync(templateFile)) {
@@ -123,9 +189,12 @@ async function createEmptyFile(filePath, fileType = "docx", creator = "Collabora
   fs.copyFileSync(templateFile, tmpPath);
   await updateDocumentMetadata(tmpPath, creator);
 
-  // Apply font preferences to .docx files
-  if (fontPrefs && fileType === "docx") {
-    await applyFontToDocx(tmpPath, fontPrefs);
+  // Apply font preferences and page size to .docx files
+  if (fileType === "docx") {
+    if (fontPrefs) {
+      await applyFontToDocx(tmpPath, fontPrefs);
+    }
+    await applyPageSizeToDocx(tmpPath, pageSize);
   }
 
   fs.renameSync(tmpPath, filePath);
@@ -271,6 +340,51 @@ function getExistingXcu(settingsDir, username) {
   return hasAny ? result : null;
 }
 
+function getUserPrefsPath(settingsDir, username) {
+  return path.join(settingsDir, "userconfig", "prefs", `${username}.json`);
+}
+
+/**
+ * Read per-user app preferences (page size etc.)
+ * @param {string} settingsDir - SETTINGS_DIR path
+ * @param {string} username - Sanitized username
+ * @returns {object} Preferences with defaults applied
+ */
+function getUserPrefs(settingsDir, username) {
+  const prefsPath = getUserPrefsPath(settingsDir, username);
+  let prefs = {};
+  if (fs.existsSync(prefsPath)) {
+    try {
+      prefs = JSON.parse(fs.readFileSync(prefsPath, "utf8"));
+    } catch (e) {
+      prefs = {};
+    }
+  }
+  return {
+    pageSize: normalizePageSize(prefs.pageSize),
+  };
+}
+
+/**
+ * Save per-user app preferences (merged with existing)
+ * @param {string} settingsDir - SETTINGS_DIR path
+ * @param {string} username - Sanitized username
+ * @param {object} prefs - Preferences to merge
+ * @returns {object} Saved preferences
+ */
+function saveUserPrefs(settingsDir, username, prefs) {
+  const prefsPath = getUserPrefsPath(settingsDir, username);
+  const current = getUserPrefs(settingsDir, username);
+  const merged = {
+    ...current,
+    ...prefs,
+    pageSize: normalizePageSize((prefs && prefs.pageSize) || current.pageSize),
+  };
+  fs.mkdirSync(path.dirname(prefsPath), { recursive: true });
+  fs.writeFileSync(prefsPath, JSON.stringify(merged, null, 2), "utf8");
+  return merged;
+}
+
 /**
  * Generate a minimal .ott template buffer with default paragraph and page styles
  * @returns {Promise<Buffer>} .ott file buffer
@@ -333,11 +447,17 @@ async function generateOttTemplate() {
 module.exports = {
   createEmptyFile,
   applyFontToDocx,
+  applyPageSizeToDocx,
   listFilesRecursive,
   listSettingsFiles,
   sanitizeUsername,
   generateWriterXcu,
   getExistingXcu,
+  getUserPrefs,
+  saveUserPrefs,
+  normalizePageSize,
   generateOttTemplate,
   STYLE_DEFINITIONS,
+  PAGE_SIZES,
+  DEFAULT_PAGE_SIZE,
 };

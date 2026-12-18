@@ -6,7 +6,17 @@ const fs = require("fs");
 const path = require("path");
 const axios = require("axios");
 
-const { createEmptyFile, generateWriterXcu, sanitizeUsername, getExistingXcu, STYLE_DEFINITIONS } = require("../helpers/files.js");
+const {
+  createEmptyFile,
+  generateWriterXcu,
+  sanitizeUsername,
+  getExistingXcu,
+  getUserPrefs,
+  saveUserPrefs,
+  STYLE_DEFINITIONS,
+  PAGE_SIZES,
+  DEFAULT_PAGE_SIZE,
+} = require("../helpers/files.js");
 const { createFileToken, decodeFileToken } = require("../helpers/filetoken.js");
 const { createAccessToken } = require("../helpers/middleware.js");
 
@@ -25,6 +35,61 @@ function isInsideFilesDir(targetPath) {
   const root = path.resolve(FILES_DIR);
   const target = path.resolve(targetPath);
   return target === root || target.startsWith(root + path.sep);
+}
+
+const DISPLAY_EXTENSIONS = [
+  ".docx",
+  ".dotx",
+  ".doc",
+  ".dot",
+  ".odt",
+  ".ott",
+  ".rtf",
+  ".txt",
+  ".xlsx",
+  ".xltx",
+  ".xls",
+  ".xlt",
+  ".ods",
+  ".ots",
+  ".csv",
+  ".pptx",
+  ".potx",
+  ".ppt",
+  ".pot",
+  ".odp",
+  ".otp",
+  ".odg",
+];
+
+const EXTENSION_MIME_MAP = {
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".dotx": "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
+  ".doc": "application/msword",
+  ".dot": "application/msword",
+  ".odt": "application/vnd.oasis.opendocument.text",
+  ".ott": "application/vnd.oasis.opendocument.text-template",
+  ".rtf": "application/rtf",
+  ".txt": "text/plain",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".xltx": "application/vnd.openxmlformats-officedocument.spreadsheetml.template",
+  ".xls": "application/vnd.ms-excel",
+  ".xlt": "application/vnd.ms-excel",
+  ".ods": "application/vnd.oasis.opendocument.spreadsheet",
+  ".ots": "application/vnd.oasis.opendocument.spreadsheet-template",
+  ".csv": "text/csv",
+  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ".potx": "application/vnd.openxmlformats-officedocument.presentationml.template",
+  ".ppt": "application/vnd.ms-powerpoint",
+  ".pot": "application/vnd.ms-powerpoint",
+  ".odp": "application/vnd.oasis.opendocument.presentation",
+  ".otp": "application/vnd.oasis.opendocument.presentation-template",
+  ".odg": "application/vnd.oasis.opendocument.graphics",
+};
+
+function getMimeTypeForFile(filename) {
+  const ext = path.extname(filename).toLowerCase();
+  return EXTENSION_MIME_MAP[ext] || "application/octet-stream";
 }
 
 function isTokenExpiring(token, leeway = 86400) {
@@ -83,7 +148,7 @@ async function ensureValidToken(req, res) {
 
 router.get("/", (req, res) => {
   const user = req.session.user;
-  const supportedExtensions = [".docx", ".xlsx", ".pptx"];
+  const supportedExtensions = DISPLAY_EXTENSIONS;
 
   // Relative path within FILES_DIR (may be empty)
   const relPath = req.query.path ? req.query.path : "";
@@ -99,11 +164,11 @@ router.get("/", (req, res) => {
   const entries = fs.readdirSync(absDir);
   const dirs = entries.filter((e) => fs.statSync(path.join(absDir, e)).isDirectory()).sort();
   const files = entries
-    .filter(
-      (e) =>
-        fs.statSync(path.join(absDir, e)).isFile() &&
-        supportedExtensions.some((ext) => e.endsWith(ext))
-    )
+    .filter((e) => {
+      if (!fs.statSync(path.join(absDir, e)).isFile()) return false;
+      const ext = path.extname(e).toLowerCase();
+      return supportedExtensions.includes(ext);
+    })
     .sort();
 
   function joinRel(name) {
@@ -212,23 +277,41 @@ router.get("/edit", async (req, res) => {
   const canWrite = mode === "edit";
   const wopiAccessToken = createAccessToken(req.session.user, rel, canWrite);
 
-  if (!req.session.user.server_url) {
+  const ext = path.extname(rel).toLowerCase();
+  const mimeType = getMimeTypeForFile(rel);
+
+  if (!req.session.user.collaboraUrls) req.session.user.collaboraUrls = {};
+
+  // Backward compat: migrate old single cached URL to per-extension cache
+  if (req.session.user.server_url && !req.session.user.collaboraUrls[ext]) {
+    req.session.user.collaboraUrls[ext] = req.session.user.server_url;
+  }
+
+  if (!req.session.user.collaboraUrls[ext]) {
     try {
       const resp = await axios.get(
         `${MIDDLEWARE_SERVER}/wopi/collaboraUrl?server=` +
           encodeURIComponent(DOCUMENTSERVER_URL) +
           `&access_token=` +
-          encodeURIComponent(wopiAccessToken)
+          encodeURIComponent(wopiAccessToken) +
+          `&extension=` +
+          encodeURIComponent(ext.replace(/^\./, "")) +
+          `&mimeType=` +
+          encodeURIComponent(mimeType)
       );
-      req.session.user.server_url = resp.data.url;
-      req.session.user.settings_url = resp.data.settings;
+      req.session.user.collaboraUrls[ext] = resp.data.url;
+      req.session.user.settings_url = resp.data.settings || req.session.user.settings_url;
+      // Keep legacy field in sync for any existing consumers
+      if (!req.session.user.server_url) {
+        req.session.user.server_url = resp.data.url;
+      }
     } catch (e) {
       return res.status(500).send("Failed to discover Collabora URL");
     }
   }
 
   const wopiSrc = `WOPISrc=` + encodeURIComponent(`${MIDDLEWARE_SERVER}/wopi/files/${token}`);
-  let source = req.session.user.server_url + wopiSrc;
+  let source = req.session.user.collaboraUrls[ext] + wopiSrc;
   res.send(`<!DOCTYPE html><html><head><title>${mode === "edit" ? "Edit" : "View"} ${path.basename(rel)} @ ${MIDDLEWARE_SERVER}</title>
     <style>
       html, body { margin: 0; padding: 0; height: 100%; width: 100%; overflow: hidden; }
@@ -384,6 +467,7 @@ router.get("/preferences", (req, res) => {
   const user = req.session.user;
   const safeName = sanitizeUsername(user.name || user.id);
   const existing = getExistingXcu(SETTINGS_DIR, safeName) || {};
+  const prefs = getUserPrefs(SETTINGS_DIR, safeName);
 
   const fonts = [
     { group: "Recommended", options: [
@@ -484,9 +568,14 @@ router.get("/preferences", (req, res) => {
   }
 
   const sections = Object.entries(STYLE_DEFINITIONS).map(([key, def]) => styleSection(key, def)).join("\n");
+  const pageSizeOptions = Object.keys(PAGE_SIZES)
+    .map((size) => `<option value="${size}"${size === prefs.pageSize ? " selected" : ""}>${size}</option>`)
+    .join("");
 
   const saved = req.query.saved === "1" ? '<p style="color:green;font-weight:bold">Preferences saved!</p>' : "";
-  const hasXcu = existing ? '<p style="color:green">&#10003; Active configuration loaded</p>' : '<p style="color:#888">Not yet configured</p>';
+  const hasXcu = existing && Object.keys(existing).length > 0
+    ? '<p style="color:green">&#10003; Active font configuration loaded</p>'
+    : '<p style="color:#888">Font configuration not yet saved (defaults apply)</p>';
 
   res.send(`<!DOCTYPE html><html><head><title>Writer Defaults — ${user.name}</title>
 <style>
@@ -502,10 +591,16 @@ legend { font-weight: bold; padding: 0 6px; }
 <a href="/">&larr; Back to Home</a>
 ${saved}
 ${hasXcu}
-<form method="POST" action="/preferences">${sections}
+<form method="POST" action="/preferences">
+  <fieldset style="margin:12px 0;padding:10px;border:1px solid #ccc;border-radius:4px">
+    <legend><strong>Page Setup (new documents)</strong></legend>
+    <div><label>Default page size:</label> <select name="pageSize">${pageSizeOptions}</select></div>
+    <p style="font-size:0.85em;color:#666;margin:6px 0 0">Applied to newly created Word (.docx) documents. Default is ${DEFAULT_PAGE_SIZE}.</p>
+  </fieldset>
+${sections}
   <div><input type="submit" value="Save Preferences"></div>
 </form>
-<p style="font-size:0.85em;color:#666">These settings generate a per-user XCU file loaded by Collabora Online. Font changes apply when you open a new Writer document.</p>
+<p style="font-size:0.85em;color:#666">These settings generate a per-user XCU file loaded by Collabora Online. Font changes apply when you open a new Writer document. Page size applies when creating a new document.</p>
 </body></html>`);
 });
 
@@ -533,8 +628,9 @@ router.post("/preferences", (req, res) => {
   try {
     fs.mkdirSync(xcuDir, { recursive: true });
     fs.writeFileSync(xcuPath, xcuContent, "utf8");
+    saveUserPrefs(SETTINGS_DIR, safeName, { pageSize: req.body.pageSize || DEFAULT_PAGE_SIZE });
   } catch (err) {
-    console.error("Failed to save XCU:", err);
+    console.error("Failed to save preferences:", err);
     return res.status(500).send("Failed to save preferences. <a href='/preferences'>Back</a>");
   }
 
@@ -574,18 +670,21 @@ router.post("/create/:createType", async (req, res) => {
   if (fs.existsSync(filePath)) return res.send("Error: File exists. <a href='/'>Back</a>");
 
   try {
-    // Look up user's XCU font preferences for .docx files
+    // Look up user's preferences for .docx files
     let fontPrefs = null;
+    let pageSize = DEFAULT_PAGE_SIZE;
     if (req.params.createType === "docx") {
       const safeName = sanitizeUsername(req.session.user.name || req.session.user.id);
       const existing = getExistingXcu(SETTINGS_DIR, safeName);
       if (existing && existing.Standard && existing.Standard.font) {
         fontPrefs = { font: existing.Standard.font, fontSize: existing.Standard.fontSize || "12" };
       }
+      const prefs = getUserPrefs(SETTINGS_DIR, safeName);
+      pageSize = prefs.pageSize || DEFAULT_PAGE_SIZE;
     }
 
     await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
-    await createEmptyFile(filePath, req.params.createType, req.session.user.name, fontPrefs);
+    await createEmptyFile(filePath, req.params.createType, req.session.user.name, { fontPrefs, pageSize });
     const token = createFileToken(rel);
     res.redirect(`/edit?file=${encodeURIComponent(token)}`);
   } catch (err) {
